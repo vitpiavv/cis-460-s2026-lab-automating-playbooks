@@ -1,8 +1,55 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 'AWS CloudFormation Template for a single-instance bastion host'
+
+# ============================================================================
+# INCIDENT RESPONSE PLAYBOOK - BASTION HOST CONTAINMENT
+# ============================================================================
+#
+# Scenario:
+# Automated monitoring detects anomalous outbound network activity from the
+# bastion host (for example: unexpected external connections, port scanning,
+# crypto-mining indicators, or suspicious data exfiltration).
+#
+# Containment Steps:
+#
+# 1. Identify the impacted EC2 instance:
+#    - Use CloudTrail, GuardDuty, VPC Flow Logs, and CloudWatch logs.
+#    - Verify the instance ID matches the bastion host.
+#
+# 2. Preserve forensic evidence BEFORE termination:
+#    - Create EBS snapshots of attached volumes.
+#    - Capture memory if your tooling supports it.
+#    - Export CloudWatch/VPC Flow Logs.
+#
+# 3. Isolate the bastion host from ALL network communication:
+#    - Update the instance security groups to ONLY use
+#      BastionIsolationSecurityGroup.
+#
+#    Example CLI command:
+#
+#    aws ec2 modify-instance-attribute \
+#      --instance-id <INSTANCE_ID> \
+#      --groups <ISOLATION_SECURITY_GROUP_ID>
+#
+# 4. Verify containment:
+#    - Confirm no inbound/outbound traffic using VPC Flow Logs.
+#    - Validate the instance cannot reach the Internet or internal VPC assets.
+#
+# 5. Investigate:
+#    - Review shell history, IAM credentials, running processes, cron jobs,
+#      installed packages, and active network connections.
+#
+# 6. Recovery:
+#    - Rebuild from a known-good AMI.
+#    - Rotate SSH keys, IAM credentials, and secrets.
+#    - Re-enable standard security groups only after validation.
+#
+# ============================================================================
+
 Parameters:
   AvailabilityZone:
     Type: AWS::EC2::AvailabilityZone::Name
+
   EnvironmentType:
     Description: "Specify which env to run in"
     Type: String
@@ -11,9 +58,11 @@ Parameters:
       - dev
       - test
       - prod
+
   LatestAmiId:
-    Type:  'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
     Default: '/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2'
+
   KeyName:
     Description: Name of an existing EC2 KeyPair for SSH
     Type: AWS::EC2::KeyPair::KeyName
@@ -28,6 +77,7 @@ Mappings:
       InstanceType: t2.small
 
 Resources:
+
   VPC:
     Type: AWS::EC2::VPC
     Properties:
@@ -35,13 +85,16 @@ Resources:
       EnableDnsSupport: true
       EnableDnsHostnames: true
       InstanceTenancy: default
+
   InternetGateway:
     Type: AWS::EC2::InternetGateway
+
   VPCGatewayAttachment:
     Type: AWS::EC2::VPCGatewayAttachment
     Properties:
       VpcId: !Ref VPC
       InternetGatewayId: !Ref InternetGateway
+
   Subnet10:
     Type: AWS::EC2::Subnet
     Properties:
@@ -49,10 +102,12 @@ Resources:
       VpcId: !Ref VPC
       CidrBlock: 10.0.10.0/24
       MapPublicIpOnLaunch: true
+
   RouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
       VpcId: !Ref VPC
+
   InternetRoute:
     Type: AWS::EC2::Route
     DependsOn: InternetGateway
@@ -60,36 +115,77 @@ Resources:
       DestinationCidrBlock: 0.0.0.0/0
       GatewayId: !Ref InternetGateway
       RouteTableId: !Ref RouteTable
+
   Subnet10RouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties:
       RouteTableId: !Ref RouteTable
       SubnetId: !Ref Subnet10
+
+  InboundAccessSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Allow inbound tcp on SSH port"
+      VpcId: !Ref VPC
+
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+
+          # Allows shell access from trusted systems INSIDE the VPC/network.
+          # Replace with a narrower CIDR range in production environments.
+          CidrIp: 10.0.0.0/16
+
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  # Isolation security group used during incident response containment.
+  # This group intentionally allows NO ingress and NO egress traffic,
+  # effectively quarantining the instance from the VPC and Internet.
+  BastionIsolationSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "IR quarantine SG - deny all inbound and outbound traffic"
+      VpcId: !Ref VPC
+
+      SecurityGroupIngress: []
+
+      SecurityGroupEgress: []
+
   BastionInstance:
     Type: AWS::EC2::Instance
     Properties:
       AvailabilityZone: !Ref AvailabilityZone
       ImageId: !Ref LatestAmiId
+
       InstanceType:
-        !FindInMap [EnvironmentTypeToInstanceType, !Ref EnvironmentType, InstanceType]
-      SecurityGroups: 
-        - !Ref 'InboundAccessSecurityGroup'
-      KeyName: !Ref 'KeyName'
-  InboundAccessSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: "Allow inbound tcp on SSH port"
-      SecurityGroupIngress:
-      - IpProtocol: tcp
-        FromPort: 22
-        ToPort: 22
-        CidrIp: 0.0.0.0/0
+        !FindInMap
+          - EnvironmentTypeToInstanceType
+          - !Ref EnvironmentType
+          - InstanceType
+
+      SubnetId: !Ref Subnet10
+
+      # Primary operational security group.
+      # During incident response containment, replace this with
+      # BastionIsolationSecurityGroup to quarantine the host.
+      SecurityGroupIds:
+        - !Ref InboundAccessSecurityGroup
+
+      KeyName: !Ref KeyName
 
 Outputs:
+
   InstanceId:
     Description: InstanceId of the newly created EC2 instance
-    Value: !Ref 'BastionInstance'
+    Value: !Ref BastionInstance
+
   URI:
     Description: URI that points to public SSH end point
     Value: !Sub ssh://${BastionInstance.PublicDnsName}
 
+  IsolationSecurityGroupId:
+    Description: Security group ID used for incident response isolation
+    Value: !Ref BastionIsolationSecurityGroup
